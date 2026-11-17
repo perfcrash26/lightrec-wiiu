@@ -1387,7 +1387,17 @@ static void rec_store_memory(struct lightrec_cstate *cstate,
 	if (invalidate) {
 		tmp3 = lightrec_alloc_reg_in(reg_cache, _jit, 0, 0);
 
-		if (c.i.op != OP_SW) {
+		if (state->mirrors_mapped) {
+			/* The store went through the mirrored RAM window (RAM_SIZE * 4), but the code LUT
+			 * only covers RAM_SIZE: fold in the offset and mask mirror addresses to RAM. */
+			if (imm) {
+				jit_addi(tmp, addr_reg, imm);
+				addr_reg = tmp;
+				lut_offt -= simm;
+			}
+			jit_andi(tmp, addr_reg, (RAM_SIZE - 1) & (c.i.op == OP_SW ? ~0u : ~3u));
+			addr_reg = tmp;
+		} else if (c.i.op != OP_SW) {
 			jit_andi(tmp, addr_reg, ~3);
 			addr_reg = tmp;
 		}
