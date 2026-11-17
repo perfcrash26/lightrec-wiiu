@@ -3,6 +3,7 @@
  * Copyright (C) 2014-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
+#include "../../libpcsxcore/pcsx_prof.h"
 #include "arch.h"
 #include "blockcache.h"
 #include "debug.h"
@@ -758,6 +759,89 @@ static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
 	return block;
 }
 
+/* Deferred compiles, for non-threaded builds on W^X platforms where only the emulation core may write code (the
+ * Wii U), so the threaded compiler can't take compiles off that core: a new block normally compiles on its first
+ * run, and a game that loads new code can compile hundreds of blocks in one frame. With lightrec_defer_max set,
+ * once a frame has compiled that many blocks, further new blocks are interpreted instead, and remembered; they
+ * compile on their first run in a later frame, when a frame's budget allows, or at once if they get hot
+ * (lightrec_defer_hot runs). The frontend resets lightrec_frame_compiles every frame and should call
+ * lightrec_compile_deferred while it would otherwise wait (pacing): deferred recompiles of already compiled
+ * blocks happen only there. */
+int lightrec_defer_max;
+int lightrec_defer_hot = 128;	/* lower compiles too early, much higher interprets hot loops */
+int lightrec_defer_idle_min = 2;	/* idle compiles only blocks that ran at least this often */
+unsigned int lightrec_frame_compiles;
+unsigned int lightrec_defer_stats[4];	/* deferred blocks, interpreted runs, hot compiles, idle compiles */
+#define DEFER_Q 4096u
+static u32 defer_q[DEFER_Q];
+static unsigned int defer_head, defer_tail;
+
+static bool lightrec_defer(struct block *block)
+{
+#if ENABLE_THREADED_COMPILER
+	return false;
+#else
+	if (!lightrec_defer_max || lightrec_frame_compiles < (unsigned int)lightrec_defer_max)
+		return false;
+	if (block->defer_cnt >= lightrec_defer_hot) {
+		lightrec_defer_stats[2]++;
+		return false;
+	}
+	if (block->defer_cnt++ == 0) {	/* u16: hot thresholds up to 65535 */
+		lightrec_defer_stats[0]++;
+		if (defer_head - defer_tail < DEFER_Q)
+			defer_q[defer_head++ % DEFER_Q] = block->pc;
+	}
+	lightrec_defer_stats[1]++;
+	return true;
+#endif
+}
+
+/* a compiled block whose ops got tagged since (BLOCK_SHOULD_RECOMPILE): over the frame's budget, put its old
+ * code back in the LUT and queue the recompile */
+static bool lightrec_defer_recompile(struct lightrec_state *state, struct block *block)
+{
+#if ENABLE_THREADED_COMPILER
+	return false;
+#else
+	if (!lightrec_defer_max || lightrec_frame_compiles < (unsigned int)lightrec_defer_max)
+		return false;
+	if (defer_head - defer_tail >= DEFER_Q)
+		return false;	/* queue full: recompile now, or the recompile would be lost */
+	lut_write(state, lut_offset(block->pc), block->function);
+	defer_q[defer_head++ % DEFER_Q] = block->pc;
+	lightrec_defer_stats[0]++;
+	return true;
+#endif
+}
+
+/* compiles up to max remembered blocks that are still uncompiled; returns how many it compiled. Only between
+ * runs of the emulated CPU (the frontend's idle time, or the SPU feed called from event handling). */
+int lightrec_compile_deferred(struct lightrec_state *state, int max)
+{
+	int n = 0;
+#if !ENABLE_THREADED_COMPILER
+	while (n < max && defer_tail != defer_head) {
+		u32 pc = defer_q[defer_tail++ % DEFER_Q];
+		struct block *block = lightrec_find_block(state->block_cache, pc);
+		if (!block || (block->function ? !block_has_flag(block, BLOCK_SHOULD_RECOMPILE) :
+			       block->defer_cnt < lightrec_defer_idle_min) ||
+		    block_has_flag(block, BLOCK_NEVER_COMPILE) || block_has_flag(block, BLOCK_IS_DEAD))
+			continue;
+		if (lightrec_compile_block(state->cstate, block))
+			break;	/* out of code space: the normal path compiles it and handles the flush */
+		lightrec_defer_stats[3]++;
+		n++;
+	}
+#endif
+	return n;
+}
+
+int lightrec_deferred_pending(void)
+{
+	return defer_head != defer_tail;
+}
+
 static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 {
 	struct block *block;
@@ -784,12 +868,19 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 		should_recompile = block_has_flag(block, BLOCK_SHOULD_RECOMPILE) &&
 			!block_has_flag(block, BLOCK_NEVER_COMPILE) &&
 			!block_has_flag(block, BLOCK_IS_DEAD);
+		/* deferred compiles: a block that was never compiled, tagged while interpreted, is still a new block (its
+		 * first compile uses the tags), so it goes through the frame's budget like one */
+		if (!ENABLE_THREADED_COMPILER && lightrec_defer_max && !block->function)
+			should_recompile = false;
 
 		if (unlikely(should_recompile)) {
 			pr_debug("Block at "PC_FMT" should recompile\n", pc);
 
 			if (ENABLE_THREADED_COMPILER) {
 				lightrec_recompiler_add(state->rec, block);
+			} else if (block->function && lightrec_defer_recompile(state, block)) {
+				/* over this frame's budget: keep running the old code (correct, it takes the slow
+				 * memory path for the newly tagged op) and recompile later */
 			} else {
 				err = lightrec_compile_block(state->cstate, block);
 				if (err) {
@@ -810,6 +901,9 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 		if (unlikely(block_has_flag(block, BLOCK_NEVER_COMPILE))) {
 			pc = lightrec_emulate_block(state, block, pc);
 
+		} else if (!ENABLE_THREADED_COMPILER && lightrec_defer(block)) {
+			/* this frame's compiles are used up: interpret, compile later */
+			pc = lightrec_emulate_block(state, block, pc);
 		} else if (!ENABLE_THREADED_COMPILER) {
 			/* Block wasn't compiled yet - run the interpreter */
 			if (block_has_flag(block, BLOCK_FULLY_TAGGED))
@@ -1445,6 +1539,9 @@ static struct block * lightrec_precompile_block(struct lightrec_state *state,
 	block->code = code;
 	block->next = NULL;
 	block->flags = 0;
+#if !ENABLE_THREADED_COMPILER
+	block->defer_cnt = 0;
+#endif
 	block->code_size = 0;
 	block->precompile_date = state->current_cycle;
 	block->nb_ops = length / sizeof(u32);
@@ -1560,6 +1657,7 @@ static void lightrec_reap_opcode_list(struct lightrec_state *state, void *data)
 int lightrec_compile_block(struct lightrec_cstate *cstate,
 			   struct block *block)
 {
+	BP_SCOPE(BP_REC); BC_INC(BC_REC_BLOCKS); lightrec_frame_compiles++;
 	struct block *dead_blocks[ARRAY_SIZE(cstate->targets)];
 	u32 was_dead[ARRAY_SIZE(cstate->targets) / 8];
 	struct lightrec_state *state = cstate->state;
@@ -1681,6 +1779,7 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 		lightrec_reaper_pause(state->reaper);
 
 	block->function = new_fn;
+	BP_JIT_NOTE(new_fn, block->code_size, block->pc);
 	block_clear_flags(block, BLOCK_SHOULD_RECOMPILE);
 
 	/* Add compiled function to the LUT */
@@ -2124,6 +2223,7 @@ void lightrec_destroy(struct lightrec_state *state)
 
 void lightrec_invalidate(struct lightrec_state *state, u32 addr, u32 len)
 {
+	BP_SCOPE(BP_REC); BC_INC(BC_REC_INVAL);
 	u32 kaddr = kunseg(addr & ~0x3);
 	enum psx_map idx = lightrec_get_map_idx(state, kaddr);
 
@@ -2146,6 +2246,7 @@ void lightrec_invalidate(struct lightrec_state *state, u32 addr, u32 len)
 
 void lightrec_invalidate_all(struct lightrec_state *state)
 {
+	BP_SCOPE(BP_REC); BC_INC(BC_REC_INVAL);
 	memset(state->code_lut, 0, lut_elm_size(state) * CODE_LUT_SIZE);
 }
 

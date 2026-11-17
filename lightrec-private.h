@@ -128,6 +128,7 @@ struct block {
 	_Atomic u8 flags;
 #else
 	u8 flags;
+	u16 defer_cnt;	/* deferred compile: interpreted runs while the frame's compile budget was used up */
 #endif
 };
 

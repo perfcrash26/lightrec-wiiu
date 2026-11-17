@@ -3,6 +3,7 @@
  * Copyright (C) 2019-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
+#include "../../libpcsxcore/pcsx_prof.h"
 #include "disassembler.h"
 #include "interpreter.h"
 #include "lightrec-private.h"
@@ -1223,6 +1224,7 @@ static u32 lightrec_emulate_block_list(struct lightrec_state *state,
 
 u32 lightrec_emulate_block(struct lightrec_state *state, struct block *block, u32 pc)
 {
+	BP_SCOPE(BP_LINT);
 	u32 offset = (kunseg(pc) - kunseg(block->pc)) >> 2;
 
 	if (offset < block->nb_ops)
