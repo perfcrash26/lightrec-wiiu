@@ -824,6 +824,11 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 	return func;
 }
 
+/* W^X platforms (Wii U codegen area): the code buffer is writable only between these calls, which nest.
+ * The platform overrides them; the default is a no-op. */
+void __attribute__((weak)) lightrec_code_write_begin(void) {}
+void __attribute__((weak)) lightrec_code_write_end(void) {}
+
 static void * lightrec_alloc_code(struct lightrec_state *state, size_t size)
 {
 	void *code;
@@ -831,7 +836,9 @@ static void * lightrec_alloc_code(struct lightrec_state *state, size_t size)
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_lock(state);
 
+	lightrec_code_write_begin();
 	code = tlsf_malloc(state->tlsf, size);
+	lightrec_code_write_end();
 
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_unlock(state);
@@ -848,7 +855,9 @@ static void lightrec_realloc_code(struct lightrec_state *state,
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_lock(state);
 
+	lightrec_code_write_begin();
 	tlsf_realloc(state->tlsf, ptr, size);
+	lightrec_code_write_end();
 
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_unlock(state);
@@ -859,7 +868,9 @@ static void lightrec_free_code(struct lightrec_state *state, void *ptr)
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_lock(state);
 
+	lightrec_code_write_begin();
 	tlsf_free(state->tlsf, ptr);
+	lightrec_code_write_end();
 
 	if (ENABLE_THREADED_COMPILER)
 		lightrec_code_alloc_unlock(state);
@@ -867,9 +878,25 @@ static void lightrec_free_code(struct lightrec_state *state, void *ptr)
 
 static char lightning_code_data[0x80000];
 
+static void * lightrec_emit_code_(struct lightrec_state *state,
+				  const struct block *block,
+				  jit_state_t *_jit, unsigned int *size);
+
 static void * lightrec_emit_code(struct lightrec_state *state,
 				 const struct block *block,
 				 jit_state_t *_jit, unsigned int *size)
+{
+	void *code;
+
+	lightrec_code_write_begin();
+	code = lightrec_emit_code_(state, block, _jit, size);
+	lightrec_code_write_end();
+	return code;
+}
+
+static void * lightrec_emit_code_(struct lightrec_state *state,
+				  const struct block *block,
+				  jit_state_t *_jit, unsigned int *size)
 {
 	bool has_code_buffer = ENABLE_CODE_BUFFER && state->tlsf;
 	jit_word_t code_size, new_code_size;
@@ -1932,8 +1959,10 @@ struct lightrec_state * lightrec_init(char *argv0,
 
 	if (ENABLE_CODE_BUFFER && nb > PSX_MAP_CODE_BUFFER
 	    && codebuf_map->address) {
+		lightrec_code_write_begin();
 		tlsf = tlsf_create_with_pool(codebuf_map->address,
 					     codebuf_map->length);
+		lightrec_code_write_end();
 		if (!tlsf) {
 			pr_err("Unable to initialize code buffer\n");
 			return NULL;
@@ -2034,8 +2063,11 @@ err_free_state:
 	lightrec_free_state(state);
 err_finish_jit:
 	finish_jit();
-	if (ENABLE_CODE_BUFFER && tlsf)
+	if (ENABLE_CODE_BUFFER && tlsf) {
+		lightrec_code_write_begin();
 		tlsf_destroy(tlsf);
+		lightrec_code_write_end();
+	}
 	return NULL;
 }
 
@@ -2056,8 +2088,11 @@ void lightrec_destroy(struct lightrec_state *state)
 	}
 
 	finish_jit();
-	if (ENABLE_CODE_BUFFER && state->tlsf)
+	if (ENABLE_CODE_BUFFER && state->tlsf) {
+		lightrec_code_write_begin();
 		tlsf_destroy(state->tlsf);
+		lightrec_code_write_end();
+	}
 
 	lightrec_free_state(state);
 }
