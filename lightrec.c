@@ -1931,7 +1931,14 @@ static struct lightrec_state *lightrec_alloc_state(bool lut_32bit)
 	void *ptr;
 
 #ifdef _SC_LEVEL1_DCACHE_SIZE
-	dcache_size = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+	{
+		/* minimal sysconf() implementations (newlib targets) return -1 or
+		 * -EINVAL for names they don't know: keep the default then */
+		long size = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+
+		if (size > 0 && !(size & (size - 1)))
+			dcache_size = size;
+	}
 #endif
 
 
