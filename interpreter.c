@@ -3,12 +3,12 @@
  * Copyright (C) 2019-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
-#include "../../libpcsxcore/pcsx_prof.h"
 #include "disassembler.h"
 #include "interpreter.h"
 #include "lightrec-private.h"
 #include "optimizer.h"
 #include "regcache.h"
+#include "wiiu-diag.h"
 
 #include <stdbool.h>
 

@@ -3,13 +3,13 @@
  * Copyright (C) 2014-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
-#include "../../libpcsxcore/pcsx_prof.h"
 #include "arch.h"
 #include "blockcache.h"
 #include "debug.h"
 #include "disassembler.h"
 #include "emitter.h"
 #include "interpreter.h"
+#include "wiiu-diag.h"
 #include "lightrec-config.h"
 #include "lightning-wrapper.h"
 #include "lightrec.h"
@@ -768,10 +768,17 @@ static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
  * lightrec_compile_deferred while it would otherwise wait (pacing): deferred recompiles of already compiled
  * blocks happen only there. */
 int lightrec_defer_max;
+unsigned int lightrec_frame_compiles;
+#ifdef WIIU_DIAG	/* diag builds: the bench tunes these and reads the counters */
 int lightrec_defer_hot = 128;	/* lower compiles too early, much higher interprets hot loops */
 int lightrec_defer_idle_min = 2;	/* idle compiles only blocks that ran at least this often */
-unsigned int lightrec_frame_compiles;
 unsigned int lightrec_defer_stats[4];	/* deferred blocks, interpreted runs, hot compiles, idle compiles */
+#define DEFER_STAT(i) lightrec_defer_stats[i]++
+#else
+static const int lightrec_defer_hot = 128;
+static const int lightrec_defer_idle_min = 2;
+#define DEFER_STAT(i) do { } while (0)
+#endif
 #define DEFER_Q 4096u
 static u32 defer_q[DEFER_Q];
 static unsigned int defer_head, defer_tail;
@@ -784,15 +791,15 @@ static bool lightrec_defer(struct block *block)
 	if (!lightrec_defer_max || lightrec_frame_compiles < (unsigned int)lightrec_defer_max)
 		return false;
 	if (block->defer_cnt >= lightrec_defer_hot) {
-		lightrec_defer_stats[2]++;
+		DEFER_STAT(2);
 		return false;
 	}
 	if (block->defer_cnt++ == 0) {	/* u16: hot thresholds up to 65535 */
-		lightrec_defer_stats[0]++;
+		DEFER_STAT(0);
 		if (defer_head - defer_tail < DEFER_Q)
 			defer_q[defer_head++ % DEFER_Q] = block->pc;
 	}
-	lightrec_defer_stats[1]++;
+	DEFER_STAT(1);
 	return true;
 #endif
 }
@@ -810,7 +817,7 @@ static bool lightrec_defer_recompile(struct lightrec_state *state, struct block 
 		return false;	/* queue full: recompile now, or the recompile would be lost */
 	lut_write(state, lut_offset(block->pc), block->function);
 	defer_q[defer_head++ % DEFER_Q] = block->pc;
-	lightrec_defer_stats[0]++;
+	DEFER_STAT(0);
 	return true;
 #endif
 }
@@ -830,7 +837,7 @@ int lightrec_compile_deferred(struct lightrec_state *state, int max)
 			continue;
 		if (lightrec_compile_block(state->cstate, block))
 			break;	/* out of code space: the normal path compiles it and handles the flush */
-		lightrec_defer_stats[3]++;
+		DEFER_STAT(3);
 		n++;
 	}
 #endif
