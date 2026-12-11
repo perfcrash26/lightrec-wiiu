@@ -1,3 +1,7 @@
+> **Unofficial Wii U copy of Lightrec.** This repository is Lightrec with the changes the PCSX ReARMed Upscaled
+> Wii U build needs (branch `wiiu`). It is not the official Lightrec repository and is not affiliated with its
+> developers; please report problems with these changes here, not upstream. The original README follows.
+
 
 # Lightrec
 
